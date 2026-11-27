@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Восьмибитная кошка поверх окна Alacritty, срисована с настоящего кота.
+
+Серый табби, подвернутые уши, белая мордочка и грудка – как на фото
+~/downloads/telegram/photo_2026-11-27_09-27-30.jpg.
+
+Прозрачный слой wayland layer-shell (overlay) ровно по геометрии окна
+Alacritty. Клики и клавиши проходят сквозь: input region пустой,
+keyboard mode NONE. Кошка видна, только когда Alacritty в фокусе.
+
+Поведение: появляется на месте -> случайная цепочка действий (буханка,
+сон, еда, вылизывание, прыжки) -> исчезает -> пауза 1.5-4 минуты.
+Пробежек через экран нет.
+
+Запуск: alacritty-cat
+Без привязки к фокусу: alacritty-cat --always
+Превью спрайтов: alacritty-cat --preview /tmp/cat.png
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+
+
+def ensure_preload():
+    """gtk4-layer-shell должен быть загружен раньше libwayland-client."""
+    lib = "/lib64/libgtk4-layer-shell.so.0"
+    if not os.path.exists(lib):
+        return
+    cur = os.environ.get("LD_PRELOAD", "")
+    if "gtk4-layer-shell" in cur:
+        return
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = (cur + ":" if cur else "") + lib
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+ensure_preload()
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("Gdk", "4.0")
+import cairo
+from gi.repository import Gdk, GLib, Gtk, Gtk4LayerShell as LS
+
+APP_ID = "local.alacritty.cat"
+DEBUG = {"pose": None, "left": False}
+TICK_MS = 40
+SCALE = 8
+GROUND_Y = 220  # линия пола, px от верха окна Alacritty
+
+BG = (26, 27, 38)
+PALETTE = {
+    "o": (60, 56, 52),  # контур
+    "g": (158, 153, 141),  # серая шерсть табби
+    "d": (92, 87, 78),  # полосы
+    "w": (236, 233, 225),  # белая мордочка, лапа, блик
+    "c": (214, 209, 198),  # грудка чуть темнее лапы
+    "e": (205, 166, 72),  # янтарный глаз
+    "p": (30, 28, 26),
+    "n": (186, 124, 112),  # нос и внутри ушей
+    "t": (230, 150, 150),  # язык
+    "b": (108, 116, 132),  # миска, приглушённая керамика
+    "f": (160, 110, 60),  # корм
+    "z": (169, 177, 214),
+    "a": (86, 130, 160),  # вода, спокойный голубой
+}
+
+
+SIT = [
+    "...oo.....oo...",
+    "...ogo...ogo...",
+    "...ongooogno...",
+    "...onggdggno...",
+    ".ooddgggggddoo.",
+    "..ogddgggddgo..",
+    ".oogwegggwegoo.",
+    "..odeegggeedo..",
+    ".ooodwwnwwdooo.",
+    "....oodddooo...",
+    "...ooddgddoo...",
+    "...oocccccoo...",
+    "..ogogogogogo..",
+    "..odododododo..",
+    "...oogooogoo...",
+    "....ogogogo....",
+    ".....oogoo.....",
+]
+
+
+def _put(rows, y, x, ch):
+    rows[y] = rows[y][:x] + ch + rows[y][x + 1 :]
+
+
+SIT_BLINK = list(SIT)
+for _y in (6, 7):
+    SIT_BLINK[_y] = SIT_BLINK[_y].replace("e", "o").replace("w", "o")
+
+SLEEP = [
+    ".............z.",
+    "...........z...",
+] + SIT_BLINK[:12] + [
+    "..ogggggggggo..",
+    "...ooooooooo...",
+]
+SLEEP2 = [
+    "..............z",
+    "............z..",
+] + SLEEP[2:]
+
+EAT_A = (
+    ["..............."] * 4
+    + SIT[0:11]
+    + [
+        "...obffffbo....",
+        "....obbbbo.....",
+    ]
+    + SIT[15:17]
+)
+_put(EAT_A, 14, 7, "n")
+_put(EAT_A, 15, 7, "n")
+
+EAT_B = (
+    ["..............."] * 5
+    + SIT[0:10]
+    + [
+        "...obffffbo....",
+        "....obbbbo.....",
+    ]
+    + SIT[15:17]
+)
+_put(EAT_B, 14, 7, "n")
+_put(EAT_B, 15, 7, "n")
+
+# Пьёт: плоская вода в миске, без языка, рябь.
+DRINK_A = (
+    ["..............."] * 4
+    + SIT[0:12]
+    + [
+        "...oaaaaaao....",
+        "....obbbbo.....",
+    ]
+    + SIT[15:17]
+)
+DRINK_B = (
+    ["..............."] * 4
+    + SIT[0:12]
+    + [
+        "...oawaaaao....",
+        "....obbbbo.....",
+    ]
+    + SIT[15:17]
+)
+
+GROOM_A = list(SIT)
+_put(GROOM_A, 9, 7, "n")
+GROOM_B = list(GROOM_A)
+# ступня 2x2 у рта, язык касается её, ножка вниз к телу
+for _y, _x in ((8, 9), (8, 10), (9, 11), (10, 11), (10, 8), (11, 8), (12, 8), (11, 11), (12, 11), (11, 9), (12, 9)):
+    _put(GROOM_B, _y, _x, "o")
+for _y, _x in ((9, 9), (9, 10), (10, 9), (10, 10), (11, 10), (12, 10)):
+    _put(GROOM_B, _y, _x, "g")
+_put(GROOM_B, 9, 8, "n")  # язык к ступне
+
+JUMP = SIT[:12] + [
+    "..oggo.oggo....",
+    "..oooo.oooo....",
+]
+
+for _name in ("SIT", "SIT_BLINK", "SLEEP", "SLEEP2", "EAT_A", "EAT_B", "DRINK_A", "DRINK_B", "GROOM_A", "GROOM_B", "JUMP"):
+    _rows = globals()[_name]
+    _w = max(len(r) for r in _rows)
+    globals()[_name] = [r.ljust(_w, ".") for r in _rows]
+
+
+def mirror(sprite):
+    return [row[::-1] for row in sprite]
+
+
+GROOM_C = mirror(GROOM_B)  # та же лапа, но слева – умывание поочерёдно
+
+LOAF = SIT
+LOAF_BLINK = SIT_BLINK
+
+
+def size(sprite):
+    return max(len(r) for r in sprite) * SCALE, len(sprite) * SCALE
+
+
+def sway_tree():
+    try:
+        out = subprocess.run(
+            ["swaymsg", "-t", "get_tree"],
+            capture_output=True, text=True, timeout=3,
+        )
+        return json.loads(out.stdout)
+    except Exception:
+        return None
+
+
+def focused_alacritty(tree):
+    if not tree:
+        return None
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.get("focused") and (node.get("app_id") or "").lower() == "alacritty":
+            return node.get("rect")
+        stack.extend(node.get("nodes", []))
+        stack.extend(node.get("floating_nodes", []))
+    return None
+
+
+def action_frames(name, x):
+    """Случайное действие кошки на месте. Пол у всех поз общий."""
+
+    def at(sprite, dy=0):
+        return sprite, x, GROUND_Y - len(sprite) * SCALE + dy
+
+    if name == "loaf":
+        for i in range(random.randint(24, 50)):
+            bob = 1 if (i // 18) % 2 else 0
+            yield at(LOAF_BLINK if i % 17 in (15, 16) else LOAF, bob)
+    elif name == "sleep":
+        for i in range(random.randint(70, 150)):
+            bob = 1 if (i // 22) % 2 else 0
+            yield at(SLEEP if (i // 10) % 2 == 0 else SLEEP2, bob)
+    elif name == "eat":
+        for i in range(random.randint(40, 90)):
+            yield at(EAT_A if (i // 6) % 2 == 0 else EAT_B)
+    elif name == "drink":
+        for i in range(random.randint(30, 70)):
+            yield at(DRINK_A if (i // 8) % 2 == 0 else DRINK_B)
+    elif name == "groom":
+        for i in range(random.randint(40, 90)):
+            phase = (i // 8) % 4
+            yield at((GROOM_A, GROOM_B, GROOM_A, GROOM_C)[phase])
+    elif name == "jump":
+        jump = mirror(JUMP) if random.random() < 0.5 else JUMP
+        for _ in range(random.randint(1, 2)):
+            for dy in (2, 5, 7, 7, 5, 2, 0):
+                yield at(jump, -dy * SCALE)
+            for _ in range(3):
+                yield at(jump)
+
+
+def cycle(w):
+    """Генератор кадров: (sprite, x, y) или None для пустого экрана.
+
+    Без пробежек: кошка появляется на месте, делает случайные дела,
+    исчезает. Появление и исчезновение плавные (alpha в tick).
+    """
+    sw, _ = size(LOAF)
+    if DEBUG["pose"]:
+        spr = globals()[DEBUG["pose"].upper()]
+        x = 30 if DEBUG["left"] else max(30, (w - size(spr)[0]) // 2)
+        while True:
+            yield spr, x, GROUND_Y - len(spr) * SCALE
+    stop = 30 if DEBUG["left"] else random.randint(int(w * 0.1), max(int(w * 0.1), int(w * 0.8) - sw))
+
+    names = ["loaf", "sleep", "eat", "drink", "groom", "jump"]
+    for _ in range(random.randint(3, 5)):
+        name = random.choice(names)
+        yield from action_frames(name, stop)
+
+    for _ in range(random.randint(2200, 6000)):  # 1.5-4 минуты паузы
+        yield None
+
+
+class CatOverlay:
+    def __init__(self, app, always=False):
+        self.always = always
+        self.win = Gtk.ApplicationWindow(application=app)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.area = Gtk.DrawingArea()
+        self.area.set_draw_func(self.on_draw)
+        self.win.set_child(self.area)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(
+            b"window, drawingarea { background-color: transparent; background-image: none; }"
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        LS.init_for_window(self.win)
+        LS.set_layer(self.win, LS.Layer.OVERLAY)
+        LS.set_namespace(self.win, "alacritty-cat")
+        LS.set_keyboard_mode(self.win, LS.KeyboardMode.NONE)
+        LS.set_exclusive_zone(self.win, -1)
+        LS.set_anchor(self.win, LS.Edge.TOP, True)
+        LS.set_anchor(self.win, LS.Edge.LEFT, True)
+        LS.set_anchor(self.win, LS.Edge.RIGHT, False)
+        LS.set_anchor(self.win, LS.Edge.BOTTOM, False)
+
+        self.win.connect("map", self.on_map)
+        self.rect = None
+        self.frame = None
+        self.draw_frame = None
+        self.alpha = 0.0
+        self.gen = None
+        self.visible = False
+        GLib.timeout_add(500, self.poll)
+        GLib.timeout_add(TICK_MS, self.tick)
+
+    def on_map(self, *_):
+        self.pass_through()
+
+    def pass_through(self):
+        surface = self.win.get_surface()
+        if surface is not None:
+            surface.set_input_region(cairo.Region())
+
+    def poll(self):
+        rect = None if self.always else focused_alacritty(sway_tree())
+        if self.always and rect is None:
+            rect = {"x": 12, "y": 70, "width": 1896, "height": 998}
+        if rect is None:
+            if self.visible:
+                self.win.set_visible(False)
+                self.visible = False
+                self.frame = None
+                self.draw_frame = None
+                self.alpha = 0.0
+            return True
+
+        if rect != self.rect:
+            self.rect = rect
+            display = Gdk.Display.get_default()
+            monitor = None
+            it = display.get_monitors()
+            for i in range(it.get_n_items()):
+                mon = it.get_item(i)
+                geo = mon.get_geometry()
+                if geo.x <= rect["x"] < geo.x + geo.width:
+                    monitor = mon
+                    break
+            if monitor is not None:
+                LS.set_monitor(self.win, monitor)
+                geo = monitor.get_geometry()
+                LS.set_margin(self.win, LS.Edge.LEFT, rect["x"] - geo.x)
+                LS.set_margin(self.win, LS.Edge.TOP, rect["y"] - geo.y)
+            self.area.set_size_request(rect["width"], rect["height"])
+            self.win.set_default_size(rect["width"], rect["height"])
+            self.gen = cycle(rect["width"])
+        if not self.visible:
+            self.win.set_visible(True)
+            self.visible = True
+        self.pass_through()
+        return True
+
+    def tick(self):
+        if not self.visible:
+            return True
+        if self.gen is None:
+            self.gen = cycle(self.rect["width"] if self.rect else 1896)
+        try:
+            self.frame = next(self.gen)
+        except StopIteration:
+            self.gen = cycle(self.rect["width"] if self.rect else 1896)
+            self.frame = next(self.gen)
+
+        # плавное появление и исчезновение
+        if self.frame is not None:
+            self.draw_frame = self.frame
+            self.alpha = min(1.0, self.alpha + 0.12)
+        else:
+            self.alpha = max(0.0, self.alpha - 0.12)
+            if self.alpha == 0.0:
+                self.draw_frame = None
+        self.area.queue_draw()
+        return True
+
+    def on_draw(self, area, cr, width, height):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if not self.draw_frame or self.alpha <= 0:
+            return
+        sprite, px, py = self.draw_frame
+        sw = max(len(r) for r in sprite) * SCALE
+        sh = len(sprite) * SCALE
+
+        # мягкая тень под кошкой, сжимается в прыжке
+        above = max(0, GROUND_Y - (py + sh))
+        k = max(0.45, 1.0 - above / 140.0)
+        cr.set_source_rgba(0, 0, 0, 0.30 * self.alpha * k)
+        cr.save()
+        cr.translate(px + sw / 2, GROUND_Y + 5)
+        cr.scale(sw * 0.42 * k, 6 * k)
+        cr.arc(0, 0, 1, 0, 2 * math.pi)
+        cr.fill()
+        cr.restore()
+
+        r = SCALE * 0.12
+        for y, row in enumerate(sprite):
+            for x, ch in enumerate(row):
+                color = PALETTE.get(ch)
+                if not color:
+                    continue
+                cr.set_source_rgba(
+                    color[0] / 255, color[1] / 255, color[2] / 255, self.alpha
+                )
+                x0, y0 = px + x * SCALE, py + y * SCALE
+                cr.new_sub_path()
+                cr.arc(x0 + SCALE - r, y0 + r, r, -math.pi / 2, 0)
+                cr.arc(x0 + SCALE - r, y0 + SCALE - r, r, 0, math.pi / 2)
+                cr.arc(x0 + r, y0 + SCALE - r, r, math.pi / 2, math.pi)
+                cr.arc(x0 + r, y0 + r, r, math.pi, 3 * math.pi / 2)
+                cr.close_path()
+                cr.fill()
+
+
+def preview(path):
+    from PIL import Image
+
+    sprites = [SIT, SLEEP, EAT_A, DRINK_A, GROOM_B, GROOM_C, JUMP]
+    gap = 3
+    widths = [max(len(r) for r in s) for s in sprites]
+    height = max(len(s) for s in sprites)
+    total = sum(widths) + gap * (len(sprites) - 1)
+    img = Image.new("RGB", (total * SCALE, height * SCALE), BG)
+    xoff = 0
+    for sprite, sw in zip(sprites, widths):
+        for y, row in enumerate(sprite):
+            for x, ch in enumerate(row):
+                color = PALETTE.get(ch)
+                if color:
+                    for dy in range(SCALE):
+                        for dx in range(SCALE):
+                            img.putpixel(((xoff + x) * SCALE + dx, y * SCALE + dy), color)
+        xoff += sw + gap
+    img.save(path)
+    print(f"превью: {path}")
+
+
+def main():
+    if "--preview" in sys.argv:
+        preview(sys.argv[sys.argv.index("--preview") + 1])
+        return
+
+    always = "--always" in sys.argv
+    DEBUG["left"] = "--left" in sys.argv
+    if "--pose" in sys.argv:
+        DEBUG["pose"] = sys.argv[sys.argv.index("--pose") + 1]
+    app = Gtk.Application(application_id=APP_ID)
+
+    def activate(app):
+        if getattr(app, "cat", None) is None:
+            app.cat = CatOverlay(app, always=always)
+        app.cat.win.set_visible(True)
+
+    app.connect("activate", activate)
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()
